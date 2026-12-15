@@ -1,0 +1,83 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.log
+
+# ---- 环境变量（含密钥，禁止提交）----
+.env
+.env.local
+.env.*.local
+
+# ---- Node / 前端 ----
+node_modules/
+frontend/node_modules/
+api-front-dev/
+# 只忽略构建产物与依赖，不忽略整个 frontend/：
+# 否则新增的前端源码（如 views/AdminPortalView.vue）无法 git add 入库。
+frontend/dist/
+frontend/.vite/
+frontend/admin(1)/admin/dist/
+frontend/admin(1)/admin/node_modules/
+*.tsbuildinfo
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 其他 ----
+*.sqlite3
+uploads/
+tmp/
+
+# SQLite/Milvus 运行产物（保留 data 中可版本化的示例文件）
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3-*
+*.db/
+*.db.lock
+*.db.lock/
+*.db.wal/
+.import_linter_cache/
+
+# 其他本地密钥环境；只保留无密钥模板
+.env.*
+!.env.example
+# 模型权重与可选本地索引运行目录，不忽略整个 data/
+*.safetensors
+*.gguf
+*.ggml
+*.onnx
+*.pt
+*.pth
+/data/model_weights/
+/data/weights/
+/data/vector_indexes/
+/data/indexes/
+
+.workbuddy/
+
+# 运行期生成物（可由脚本重建，不入库）
+.pytest_tmp/
+data/vector.db
+uploads/
+contexts/sales_assistant/data/faq.md.state.json
+# 后台「系统配置」的可改项覆盖值：本机运行状态，不入库
+data/admin_runtime.json
