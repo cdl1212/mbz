@@ -20,46 +20,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.ECS_HOST }}
-          username: ${{ secrets.ECS_USER }}
-          key: ${{ secrets.ECS_SSH_KEY }}
-          port: ${{ secrets.ECS_PORT || 22 }}
-          script_stop: true
-          command_timeout: 20m
-          script: |
-            set -euo pipefail
-            cd /opt/mbz/app
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          ECS_PORT: ${{ secrets.ECS_PORT }}
+          # 两种密钥格式都支持：优先用单行 base64 的 ECS_SSH_KEY_B64，
+          # 没有时退回多行的 ECS_SSH_KEY。
+          ECS_SSH_KEY_B64: ${{ secrets.ECS_SSH_KEY_B64 }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          PORT="${ECS_PORT:-22}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
 
-            # 以远端 main 为准；.env 未被 Git 跟踪，不会被清掉。
-            git fetch origin main
-            git reset --hard origin/main
-            echo "部署提交: $(git rev-parse --short HEAD)"
-
-            cd mbz_0923
-            COMPOSE="docker compose -f docker-compose.prod.yml"
-
-            echo "[1/4] 构建 api / web 镜像"
-            $COMPOSE build api web
-
-            echo "[2/4] 执行数据库迁移"
-            $COMPOSE run --rm api python -m shared.infrastructure.db.init_db
-
-            echo "[3/4] 启动/更新容器"
-            $COMPOSE up -d
-
-            echo "[4/4] 健康检查"
-            for i in $(seq 1 40); do
-              if curl -fsS http://127.0.0.1/api/v1/health/ready >/dev/null 2>&1; then
-                echo "部署成功: $(git rev-parse --short HEAD)"
-                docker image prune -f >/dev/null 2>&1 || true
-                exit 0
-              fi
-              sleep 3
-            done
-
-            echo "ERROR: 健康检查失败"
-            $COMPOSE ps || true
-            $COMPOSE logs --tail=80 api || true
+          if [ -n "${ECS_SSH_KEY_B64:-}" ]; then
+            printf '%s' "$ECS_SSH_KEY_B64" | base64 -d > ~/.ssh/deploy_key
+          elif [ -n "${ECS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$ECS_SSH_KEY" > ~/.ssh/deploy_key
+          else
+            echo "ERROR: 未设置 ECS_SSH_KEY_B64 或 ECS_SSH_KEY"
             exit 1
+          fi
+          chmod 600 ~/.ssh/deploy_key
+          grep -q "PRIVATE KEY" ~/.ssh/deploy_key || { echo "ERROR: 私钥内容无效"; exit 1; }
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "$ECS_USER@$ECS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/mbz/app
+
+          # 以远端 main 为准；.env 未被 Git 跟踪，不会被清掉。
+          git fetch origin main
+          git reset --hard origin/main
+          echo "部署提交: $(git rev-parse --short HEAD)"
+
+          cd mbz_0923
+          COMPOSE="docker compose -f docker-compose.prod.yml"
+
+          echo "[1/4] 构建 api / web 镜像"
+          $COMPOSE build api web
+
+          echo "[2/4] 执行数据库迁移"
+          $COMPOSE run --rm api python -m shared.infrastructure.db.init_db
+
+          echo "[3/4] 启动/更新容器"
+          $COMPOSE up -d
+
+          echo "[4/4] 健康检查"
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1/api/v1/health/ready >/dev/null 2>&1; then
+              echo "部署成功: $(git rev-parse --short HEAD)"
+              docker image prune -f >/dev/null 2>&1 || true
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "ERROR: 健康检查失败"
+          $COMPOSE ps || true
+          $COMPOSE logs --tail=80 api || true
+          exit 1
+          REMOTE
