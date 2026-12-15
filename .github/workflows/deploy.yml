@@ -1,0 +1,65 @@
+name: Deploy to ECS
+
+# 推送到 main 自动部署；也可以在 Actions 页面手动点 Run workflow。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mbz_0923/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# 同一时间只跑一个部署，后来的排队等待，不取消正在进行的部署。
+concurrency:
+  group: deploy-ecs
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: SSH 到 ECS 拉代码并重建
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.ECS_HOST }}
+          username: ${{ secrets.ECS_USER }}
+          key: ${{ secrets.ECS_SSH_KEY }}
+          port: ${{ secrets.ECS_PORT || 22 }}
+          script_stop: true
+          command_timeout: 20m
+          script: |
+            set -euo pipefail
+            cd /opt/mbz/app
+
+            # 以远端 main 为准；.env 未被 Git 跟踪，不会被清掉。
+            git fetch origin main
+            git reset --hard origin/main
+            echo "部署提交: $(git rev-parse --short HEAD)"
+
+            cd mbz_0923
+            COMPOSE="docker compose -f docker-compose.prod.yml"
+
+            echo "[1/4] 构建 api / web 镜像"
+            $COMPOSE build api web
+
+            echo "[2/4] 执行数据库迁移"
+            $COMPOSE run --rm api python -m shared.infrastructure.db.init_db
+
+            echo "[3/4] 启动/更新容器"
+            $COMPOSE up -d
+
+            echo "[4/4] 健康检查"
+            for i in $(seq 1 40); do
+              if curl -fsS http://127.0.0.1/api/v1/health/ready >/dev/null 2>&1; then
+                echo "部署成功: $(git rev-parse --short HEAD)"
+                docker image prune -f >/dev/null 2>&1 || true
+                exit 0
+              fi
+              sleep 3
+            done
+
+            echo "ERROR: 健康检查失败"
+            $COMPOSE ps || true
+            $COMPOSE logs --tail=80 api || true
+            exit 1
