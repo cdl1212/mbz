@@ -20,6 +20,7 @@ from shared.common.exception.errors import (
 
 from ..domain.error import (
     DocumentBusyError,
+    FaqVectorRebuildError,
     IndexingUnavailableError,
     InvalidFilterError,
     InvalidFollowUpError,
@@ -29,6 +30,7 @@ from ..domain.error import (
     PermissionDeniedError,
     TeachingKbUnavailableError,
     UploadRejectedError,
+    UserInUseError,
 )
 
 
@@ -40,12 +42,18 @@ def translate(exc: Exception) -> AppError:
         return NotFoundHttp(str(exc))
     if isinstance(exc, DocumentBusyError):
         return ConflictError(str(exc))
+    if isinstance(exc, UserInUseError):
+        return ConflictError(str(exc))
     if isinstance(
         exc, InvalidFollowUpError | InvalidLeadStatusError | InvalidFilterError | UploadRejectedError
     ):
         return ValidationHttp(str(exc))
     if isinstance(
-        exc, LeadWriteUnavailableError | IndexingUnavailableError | TeachingKbUnavailableError
+        exc,
+        LeadWriteUnavailableError
+        | IndexingUnavailableError
+        | TeachingKbUnavailableError
+        | FaqVectorRebuildError,
     ):
         return UpstreamError(str(exc))
     return AppError(str(exc))

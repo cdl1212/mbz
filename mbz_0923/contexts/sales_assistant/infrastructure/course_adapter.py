@@ -19,13 +19,15 @@ from shared.infrastructure.http.client import HTTPClient
 # 数据目录：本文件在 infrastructure/ 下，向上一级就是 contexts/sales_assistant
 _DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
-# 真实课程系统的基础地址（来自《接口清单.xlsx》，联调/上线用）
-_BASE_URL = "https://www.mbz-edu.cn"
+# 课程接口的基础地址（默认值）。N-01：真正生效的是配置 Settings.course_api_base_url，
+# 由组合根（interface/dependencies.py）读出来注入；这里只当作「配置没填时的兜底默认值」，
+# 保证本地不配也能用，而测试/预发环境通过配置就能切换地址、不用改代码。
+_DEFAULT_BASE_URL = "https://www.mbz-edu.cn"
 
-# 课程列表接口的完整地址（2026-12-12 实测确认，不需要登录）
-# 地址里的 1/50 表示“第 1 页，每页 50 门”（单个二级分类下目前最多 22 门，够用）
-# 注意：最后一段固定写 "undefined"，真正的筛选条件要放在请求体里（见 get_courses）
-_COURSE_LIST_URL = f"{_BASE_URL}/eduservice/coursefront/getFrontCourseList/1/50/undefined"
+# 课程列表接口的“路径”（2026-12-12 实测确认，不需要登录）。
+# 路径里的 1/50 表示“第 1 页，每页 50 门”（单个二级分类下目前最多 22 门，够用）。
+# 最后一段固定写 "undefined"，真正的筛选条件要放在请求体里（见 get_courses）
+_COURSE_LIST_PATH = "/eduservice/coursefront/getFrontCourseList/1/50/undefined"
 
 # 匹配 HTML 标签的正则，例如 "<p>"、"</p>"、"<br/>"
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
@@ -124,47 +126,89 @@ class MockCourseCatalogAdapter:
         """取某个一级方向下的二级岗位列表。"""
         return list(self._level2.get(parent_id, []))
 
-    async def get_courses(self, level2_id: str) -> list[Course]:
-        """取某个二级岗位下的课程列表。"""
-        return list(self._courses.get(level2_id, []))
+    async def get_courses(
+        self, level2_id: str | None = None, level1_id: str | None = None
+    ) -> list[Course]:
+        """取课程列表（本地假数据）。
+
+        参数说明（和真实接口请求体里的两个字段一一对应）：
+        - level2_id：二级岗位 id。传了它，就只返回这个岗位的课程；
+        - level1_id：一级方向 id。只传它（level2_id 为 None）时，返回这个方向下
+          所有二级岗位的课程；
+        - 两个都不传：返回全部课程（相当于真实接口传 {}）。
+        """
+        if level2_id:
+            # 选了具体岗位：直接拿这个岗位的课程
+            return list(self._courses.get(level2_id, []))
+
+        if level1_id:
+            # 只选了一级方向：把这个方向下面所有二级岗位的课程拼起来
+            courses: list[Course] = []
+            for category in self._level2.get(level1_id, []):
+                courses.extend(self._courses.get(category.id, []))
+            return courses
+
+        # 一级、二级都没选：返回全部课程
+        all_courses: list[Course] = []
+        for items in self._courses.values():
+            all_courses.extend(items)
+        return all_courses
 
 
 class CourseApiAdapter:
     """联调 / 上线用：调真实课程接口。
 
-    接口来源：《接口清单.xlsx》+ 2026-12-12 实测
+    接口来源：《接口清单.xlsx》+ 2026-12-15 实测
     - 分类树：GET /eduservice/subject/getAllSubject（返回一级 + 二级分类，已实测可用）
     - 课程列表：POST /eduservice/coursefront/getFrontCourseList/1/50/undefined
-      请求体传空 {}，一次返回全部课程，再按 subjectId 过滤出当前岗位。
-      注意：不需要登录。返回字段是 title / description / duration / cover。
+      请求体传 {"subjectId": 二级分类 id, "subjectParentId": 一级分类 id}，按分类过滤课程
+      （对应接口清单第 4 / 6 行；两个都不传就是 {} 查全部）。不需要登录。
+      返回字段是 title / description / duration / cover / subjectId / subjectParentId。
 
     接口挂了会回落内置兜底分类树，保证对话不中断（R2 / 可用性）。
     """
 
-    def __init__(self, http_client: HTTPClient | None = None) -> None:
+    def __init__(self, http_client: HTTPClient | None = None, base_url: str = "") -> None:
         self.http_client = http_client
+        # N-01：接口地址优先用「组合根注入的配置」，配置没填时才退回默认值。
+        # rstrip("/") 去掉结尾多余的斜杠，避免拼出 "https://xxx//eduservice" 这种双斜杠。
+        self._base_url = (base_url or _DEFAULT_BASE_URL).rstrip("/")
+        # A-3：记录“最近一次取分类树是否走了兜底树”，给 CachedCourseCatalog 判断要不要写缓存。
+        # 兜底树的 id（如 be）和真实树的 id（长数字）不一样，如果把它缓存了，
+        # 接口恢复后也会继续用旧 id / 给出空列表（所以兜底结果不缓存）。
+        self._used_fallback = False
+
+    @property
+    def used_fallback(self) -> bool:
+        """最近一次 get_level1 / get_level2 是否回退到了内置兜底树（A-3）。"""
+        return self._used_fallback
 
     async def _get_subject_tree(self) -> list[dict]:
         """调 getAllSubject 拿完整分类树（一级 + 二级）。"""
-        resp = await self.http_client.get(f"{_BASE_URL}/eduservice/subject/getAllSubject")
+        resp = await self.http_client.get(f"{self._base_url}/eduservice/subject/getAllSubject")
         return resp.get("data", {}).get("list", [])
 
     async def get_level1(self) -> list[Category]:
         """取一级分类（真实接口），失败回落兜底树。"""
+        self._used_fallback = False
         try:
             tree = await self._get_subject_tree()
             if tree:
                 return [Category(id=item["id"], name=item["title"]) for item in tree]
         except Exception:
             logger.warning("course_api_get_level1_failed")
+        # 走到这里说明真实接口没取到，使用了兜底树（A-3：标记一下，缓存层不要缓存它）
+        self._used_fallback = True
         return classifier_tree.get_level1()
 
     async def get_level2(self, parent_id: str) -> list[Category]:
         """取某个一级分类下的二级岗位（真实接口），失败回落兜底树。"""
+        self._used_fallback = False
         try:
             tree = await self._get_subject_tree()
         except Exception:
             logger.warning("course_api_get_level2_failed")
+            self._used_fallback = True
             return classifier_tree.get_level2(parent_id)
 
         for item in tree:
@@ -175,26 +219,40 @@ class CourseApiAdapter:
                 ]
         return []  # 真实树里没有这个父分类，返回空（不硬编）
 
-    async def get_courses(self, level2_id: str) -> list[Course]:
-        """取某个二级岗位下的课程列表（真实接口）。
+    async def get_courses(
+        self, level2_id: str | None = None, level1_id: str | None = None
+    ) -> list[Course]:
+        """取课程列表（真实接口），按《接口清单.xlsx》第 4 / 6 行的方式“携带分类 id”。
 
-        正确的调用方式（实测确认，不需要登录）：
+        FR-002 的要求原文：“实时调用已有课程系统接口（getFrontCourseList，
+        携带二级分类 id 与一级分类 id）查询课程列表”。对应的请求如下：
+
         - 地址：getFrontCourseList/1/50/undefined
-          （最后一段固定是 "undefined"，不要把分类 id 放在这里，
-            放进去接口会返回 0 条 —— 这就是之前的 bug）
-        - 请求体：{}（空对象，查全部课程；再按 subjectId 过滤出当前岗位的）
+          （最后一段固定是 "undefined"，不要把分类 id 放这里）
+        - 请求体：{"subjectId": 二级分类 id, "subjectParentId": 一级分类 id}
+          * 第 6 行：两个都传 -> 查这个二级岗位下的课程；
+          * 第 4 行：只传 subjectParentId（subjectId 传空字符串）-> 查这个一级方向下的课程；
+          * 第 5 行：两个都传空 -> 查全部课程（就是 {}）。
+        - 2026-12-15 实测：按分类过滤可用，且不需要登录。
+          （之前测出 400，是 PowerShell 里用 curl -d '...' 传 JSON 时引号被吃掉，
+           不是接口不支持——改成发正确的 JSON 就 200 了。）
 
         接口返回的每门课，字段和 Course 对象的对应关系：
           title        -> name      课程名
           description  -> intro     课程简介（是 HTML，要先清洗成纯文字）
           cover        -> cover     封面图地址
           duration     -> duration  时长（单位是秒，要换算成“约 x 小时”）
+
+        为什么下面还保留“本地再过滤”：接口已经按条件返回了，这里再按 id 拦一遍，
+        万一接口哪天不过滤了，也不会把别的岗位的课混进来（保险）。
         """
+        # 把“一级/二级分类 id”放进请求体（没传就发空字符串，和接口清单的写法一致）
+        body = {
+            "subjectId": level2_id or "",
+            "subjectParentId": level1_id or "",
+        }
         try:
-            resp = await self.http_client.post(
-                _COURSE_LIST_URL,
-                json={},  # 空 body：一次拿回全部课程，再按 subjectId 过滤
-            )
+            resp = await self.http_client.post(f"{self._base_url}{_COURSE_LIST_PATH}", json=body)
             data = resp.get("data") or {}
             items = data.get("items") or []
         except Exception:
@@ -206,8 +264,12 @@ class CourseApiAdapter:
         # 把接口的每一门课，转换成我们自己的 Course 对象
         courses = []
         for item in items:
-            # 接口一次返回全部课程，这里只留下属于当前二级岗位的
-            if item.get("subjectId") != level2_id:
+            # 保险过滤 1：二级岗位要匹配（没传二级就不过滤这一项）
+            if level2_id and item.get("subjectId") != level2_id:
+                continue
+            # 保险过滤 2：一级方向要匹配（返回里带 subjectParentId；没带就跳过）
+            parent_id = item.get("subjectParentId")
+            if level1_id and parent_id and parent_id != level1_id:
                 continue
             courses.append(
                 Course(
@@ -240,20 +302,38 @@ class CachedCourseCatalog:
             fetch 真正去取数据的函数（返回对象列表）
             load  把缓存里的字典还原成对象的函数（如 Category / Course）
         """
-        cached = await self._cache.get(key)
+        # A-1：缓存只是加速，不能因为缓存挂了就让对话失败。
+        # 读缓存失败 -> 当作没命中（继续走真实接口）；写缓存失败 -> 只记日志。
+        try:
+            cached = await self._cache.get(key)
+        except Exception:  # noqa: BLE001 - 缓存坏了继续走真实接口
+            logger.warning("course_cache_read_failed")
+            cached = None
         if cached is not None:
             return [load(item) for item in cached]
 
         # 没命中就排队：同一时刻只放一个去取（防击穿）
         async with self._lock:
             # 排队进来后再查一次：可能刚才已经有人取好了
-            cached = await self._cache.get(key)
+            try:
+                cached = await self._cache.get(key)
+            except Exception:  # noqa: BLE001 - 缓存坏了继续走真实接口
+                logger.warning("course_cache_read_failed")
+                cached = None
             if cached is not None:
                 return [load(item) for item in cached]
 
             items = await fetch()
-            # 缓存只能存 JSON（字典/列表），存之前把对象转成字典
-            await self._cache.set(key, [asdict(item) for item in items], ttl=self._ttl)
+            # A-3：兜底树的结果、空列表都不写缓存。
+            # 原因：兜底树的 id（如 be）与真实接口 id（长数字）不一样；
+            # 如果缓存了兜底结果，接口恢复后还会继续返回旧 id / 空列表，导致用户选不动。
+            from_fallback = bool(getattr(self._inner, "used_fallback", False))
+            if items and not from_fallback:
+                # 缓存只能存 JSON（字典/列表），存之前把对象转成字典
+                try:
+                    await self._cache.set(key, [asdict(item) for item in items], ttl=self._ttl)
+                except Exception:  # noqa: BLE001 - 写缓存失败不影响本次返回
+                    logger.warning("course_cache_write_failed")
             return items
 
     async def get_level1(self) -> list[Category]:
@@ -272,6 +352,8 @@ class CachedCourseCatalog:
             lambda item: Category(**item),
         )
 
-    async def get_courses(self, level2_id: str) -> list[Course]:
-        """不缓存：课程列表实时查询（需求要求）。"""
-        return await self._inner.get_courses(level2_id)
+    async def get_courses(
+        self, level2_id: str | None = None, level1_id: str | None = None
+    ) -> list[Course]:
+        """不缓存：课程列表实时查询（需求要求）；一级 / 二级 id 原样传给底层。"""
+        return await self._inner.get_courses(level2_id, level1_id)

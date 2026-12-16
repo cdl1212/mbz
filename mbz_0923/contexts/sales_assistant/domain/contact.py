@@ -72,6 +72,22 @@ def extract_contact(text: str | None) -> ContactInfo:
     return ContactInfo()
 
 
+def mask_phones(text: str | None) -> str:
+    """把文本里的手机号替换成脱敏形式（例如 138****5678）。
+
+    用途（B-2）：最近对话 / 当前问题会作为上下文发给外部大模型，
+    不能把用户留过的原手机号一起发出去；抽取（extract_contact）和落库仍用原文。
+    """
+    if not text:
+        return ""
+
+    def _replace(match: re.Match) -> str:
+        phone = match.group(0)
+        return phone[:3] + "****" + phone[-4:]
+
+    return _PHONE_RE.sub(_replace, text)
+
+
 def extract_surname(text: str | None) -> str | None:
     """从一句话里抽“姓什么”，如“我姓张” -> 张；支持复姓如“欧阳”。"""
     if not text:

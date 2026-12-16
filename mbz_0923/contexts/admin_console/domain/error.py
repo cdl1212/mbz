@@ -41,5 +41,13 @@ class TeachingKbUnavailableError(AdminError):
     """助教知识库接口不可用（网络/5xx）。"""
 
 
+class FaqVectorRebuildError(AdminError):
+    """销售助手 FAQ 向量库重建失败（网络/5xx/部分失败）。"""
+
+
 class LeadWriteUnavailableError(AdminError):
     """线索写入能力尚未接入（sales 领域未提供管理端口）。"""
+
+
+class UserInUseError(AdminError):
+    """用户仍被业务数据引用，物理删除会破坏审计/业务链。"""

@@ -22,7 +22,7 @@ class CountingCatalog:
         self.level2_calls += 1
         return [Category(id="be_java", name="Java 后端工程师")]
 
-    async def get_courses(self, level2_id):
+    async def get_courses(self, level2_id=None, level1_id=None):
         self.courses_calls += 1
         return [Course(name="Java 后端工程师", intro="Java 全栈课程")]
 
@@ -70,3 +70,62 @@ async def test_courses_are_not_cached():
     await catalog.get_courses("be_java")
 
     assert inner.courses_calls == 2
+
+
+# ---------- 第三轮整改 A-1 / A-3 ----------
+
+
+class BrokenCache:
+    """缓存一读/写就抛错，模拟 Redis 挂掉（A-1）。"""
+
+    async def get(self, key):
+        raise RuntimeError("cache down")
+
+    async def set(self, key, value, ttl=None):
+        raise RuntimeError("cache down")
+
+
+class EmptyCatalog(CountingCatalog):
+    """分类树返回空列表的假目录（A-3：空结果不写缓存）。"""
+
+    async def get_level1(self):
+        self.level1_calls += 1
+        return []
+
+
+async def test_cache_failure_does_not_break_catalog():
+    """A-1：缓存挂了，仍然直接走底层接口拿数据，不中断。"""
+    inner = CountingCatalog()
+    catalog = CachedCourseCatalog(inner, BrokenCache())
+
+    result = await catalog.get_level1()
+
+    assert result and result[0].id == "be"
+    assert inner.level1_calls == 1
+
+
+async def test_fallback_results_are_not_cached():
+    """A-3：兜底树的结果不写缓存，避免接口恢复后还返回兜底依赖的旧 id。"""
+    inner = CountingCatalog()
+    inner.used_fallback = True  # 模拟 CourseApiAdapter 走了兜底树
+    cache = FakeCache()
+    catalog = CachedCourseCatalog(inner, cache)
+
+    await catalog.get_level1()
+    await catalog.get_level1()
+
+    assert inner.level1_calls == 2
+    assert "course:level1" not in cache.data
+
+
+async def test_empty_results_are_not_cached():
+    """A-3：空列表不写缓存（否则接口恢复后还会被空结果卡 300 秒）。"""
+    inner = EmptyCatalog()
+    cache = FakeCache()
+    catalog = CachedCourseCatalog(inner, cache)
+
+    await catalog.get_level1()
+    await catalog.get_level1()
+
+    assert inner.level1_calls == 2
+    assert "course:level1" not in cache.data
